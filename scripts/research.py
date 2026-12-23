@@ -22,18 +22,30 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Iterable, Optional, Union
 
+from document_converters import (
+    ConversionResult,
+    FormatInfo,
+    detect_format,
+    extract_document,
+    format_capabilities,
+)
+
 try:
     from zoneinfo import ZoneInfo
 except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore[assignment]
 
 
-VERSION = "0.1.0"
-MAX_RESPONSE_BYTES = 15_000_000
+VERSION = "0.2.0"
+MAX_RESPONSE_BYTES = 100_000_000
+MAX_HTML_BYTES = 15_000_000
 MAX_IMAGE_BYTES = 8_000_000
 DEFAULT_MAX_IMAGES = 20
-USER_AGENT = "LocalWebCaptureAndSearch/0.1 (+local archive; no cloud fallback)"
-MARKDOWN_ACCEPT = "text/markdown, text/plain;q=0.9, text/html;q=0.8, application/xhtml+xml;q=0.8"
+USER_AGENT = "LocalWebCaptureAndSearch/0.2 (+local archive; no cloud fallback)"
+MARKDOWN_ACCEPT = (
+    "text/markdown, text/html;q=0.8, application/xhtml+xml;q=0.8, "
+    "application/pdf, application/octet-stream;q=0.7, */*;q=0.5"
+)
 
 TRACKING_PARAMS = {
     "fbclid",
@@ -319,6 +331,8 @@ def fetch_url(url: str, timeout: int) -> FetchResult:
             headers = {key.lower(): value for key, value in response.headers.items()}
             content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
             charset = response.headers.get_content_charset()
+            if content_type in {"text/html", "application/xhtml+xml"} and len(body) > MAX_HTML_BYTES:
+                raise FetchError(f"HTML 响应超过 {MAX_HTML_BYTES} 字节上限")
             return FetchResult(
                 final_url=response.geturl(),
                 status=response.status,
@@ -1122,6 +1136,14 @@ def quality_rank(status: str, markdown: str) -> tuple[int, int]:
     return rank, text_units(markdown)
 
 
+def conversion_quality_status(result: ConversionResult, markdown: str) -> str:
+    if not result.textual:
+        return "partial"
+    if result.warnings:
+        return "partial"
+    return "ok" if text_units(markdown) >= 8 else "partial"
+
+
 def yaml_scalar(value: Any) -> str:
     if value is None:
         return "null"
@@ -1143,6 +1165,8 @@ def build_frontmatter(metadata: dict[str, Any]) -> str:
         ("language", "language"),
         ("status", "status"),
         ("extractor", "extractor"),
+        ("format", "format"),
+        ("original_file", "original_file"),
         ("content_sha256", "content_sha256"),
     ]
     lines = ["---"]
@@ -1377,6 +1401,11 @@ def archive_previous(source_dir: Path, old_meta: dict[str, Any]) -> None:
         json.dumps(old_meta, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    old_original = str(old_meta.get("original_file") or "")
+    if old_original:
+        original_path = source_dir / old_original
+        if original_path.exists():
+            shutil.copy2(original_path, history_dir / original_path.name)
 
 
 def write_capture(
@@ -1385,6 +1414,8 @@ def write_capture(
     markdown: str,
     raw_html: Optional[bytes],
     save_html: bool,
+    original_bytes: Optional[bytes] = None,
+    original_name: Optional[str] = None,
 ) -> tuple[Path, str]:
     source_id = metadata["source_id"]
     source_dir = collection_dir / "sources" / source_id
@@ -1403,6 +1434,8 @@ def write_capture(
     full_note = build_frontmatter(metadata) + markdown
     note_path = source_dir / "note.md"
     note_path.write_text(full_note, encoding="utf-8")
+    if original_bytes is not None and original_name:
+        (source_dir / original_name).write_bytes(original_bytes)
     metadata["note_path"] = str(note_path)
     metadata["meta_path"] = str(meta_path)
     meta_path.write_text(
@@ -1438,6 +1471,8 @@ def load_cached_result(collection_dir: Path, row: dict[str, Any]) -> dict[str, A
         "source_url": row["source_url"],
         "path": row["note_path"],
         "route": row["extractor"],
+        "format": metadata.get("format", ""),
+        "original_file": metadata.get("original_file", ""),
         "warnings": metadata.get("warnings", []),
     }
 
@@ -1471,8 +1506,13 @@ def capture_one(
     markdown = ""
     route = engine
     final_url = requested_url
+    content_type = ""
     raw_html: Optional[bytes] = None
     raw_html_text = ""
+    original_bytes: Optional[bytes] = None
+    original_name = ""
+    original_info: Optional[FormatInfo] = None
+    conversion_result: Optional[ConversionResult] = None
     status = "failed"
     direct_error: Optional[str] = None
     route_attempts: list[dict[str, str]] = []
@@ -1489,8 +1529,14 @@ def capture_one(
                 metadata = {"title": title}
                 route = "native_markdown"
                 route_attempts.append({"route": route, "result": "ok"})
-            elif content_type in {"text/html", "application/xhtml+xml"} or (
-                not content_type and b"<html" in fetched.body[:2048].lower()
+            elif (
+                content_type in {"text/html", "application/xhtml+xml"}
+                or (not content_type and b"<html" in fetched.body[:2048].lower())
+                or (
+                    content_type in {"", "application/octet-stream"}
+                    and Path(urllib.parse.urlsplit(final_url).path).suffix.lower()
+                    in {".html", ".htm", ".xhtml"}
+                )
             ):
                 raw_html = fetched.body
                 raw_html_text = decode_text(fetched.body, fetched.charset)
@@ -1553,10 +1599,56 @@ def capture_one(
                 route = "native_markdown"
                 route_attempts.append({"route": route, "result": "ok"})
             else:
-                raise FetchError(
-                    f"不支持的内容类型 '{content_type or 'unknown'}'；"
-                    "v0.1 尚未启用 PDF 与 Office 转换"
+                original_info = detect_format(
+                    final_url,
+                    fetched.headers,
+                    content_type,
+                    fetched.body,
                 )
+                original_bytes = fetched.body
+                original_name = f"original{original_info.extension}"
+                filename = (
+                    Path(urllib.parse.urlsplit(final_url).path).name
+                    or f"document{original_info.extension}"
+                )
+                try:
+                    conversion_result = extract_document(
+                        fetched.body,
+                        original_info,
+                        filename,
+                        timeout,
+                        fetched.charset,
+                    )
+                    metadata.update(
+                        {
+                            key: value
+                            for key, value in conversion_result.metadata.items()
+                            if value not in (None, "")
+                        }
+                    )
+                    markdown = conversion_result.markdown
+                    warnings.extend(conversion_result.warnings)
+                    route = conversion_result.extractor
+                    route_attempts.append(
+                        {
+                            "route": route,
+                            "result": "ok" if conversion_result.textual else "partial",
+                        }
+                    )
+                except Exception as exc:
+                    title = Path(filename).stem or "原始文件"
+                    warnings.append(
+                        f"{original_info.label} 文本提取失败：{exc}；已保留原始文件"
+                    )
+                    metadata.update({"title": title, "format": original_info.label})
+                    markdown = (
+                        f"# {title}\n\n"
+                        f"> 原始文件已直接下载并保存为 `{original_name}`。\n"
+                    )
+                    route = "download_only"
+                    route_attempts.append(
+                        {"route": route, "result": f"文本提取失败：{exc}"}
+                    )
         except Exception as exc:
             direct_error = str(exc)
             route_attempts.append({"route": engine, "result": direct_error})
@@ -1564,20 +1656,26 @@ def capture_one(
     if engine == "crawl4ai":
         direct_error = "Direct fetch skipped by explicit crawl4ai engine"
 
-    status = quality_status(markdown) if markdown else "failed"
+    if conversion_result is not None:
+        status = conversion_quality_status(conversion_result, markdown)
+    else:
+        status = quality_status(markdown) if markdown else "failed"
 
     needs_browser_fallback = (
-        engine == "crawl4ai"
-        or (
-            engine == "auto"
-            and route != "native_markdown"
-            and (
-                status == "failed"
-                or direct_error is not None
-                or (
-                    status == "partial"
-                    and raw_html_text
-                    and re.search(r"<script\b", raw_html_text, re.IGNORECASE)
+        original_bytes is None
+        and (
+            engine == "crawl4ai"
+            or (
+                engine == "auto"
+                and route != "native_markdown"
+                and (
+                    status == "failed"
+                    or direct_error is not None
+                    or (
+                        status == "partial"
+                        and raw_html_text
+                        and re.search(r"<script\b", raw_html_text, re.IGNORECASE)
+                    )
                 )
             )
         )
@@ -1627,7 +1725,10 @@ def capture_one(
     elif engine == "auto" and status != "ok" and shutil.which("crwl") is None:
         warnings.append("Crawl4AI 未安装，无法启用动态页面后备")
 
-    status = quality_status(markdown) if markdown else "failed"
+    if conversion_result is not None:
+        status = conversion_quality_status(conversion_result, markdown)
+    else:
+        status = quality_status(markdown) if markdown else "failed"
     if (
         route == "native_markdown"
         and status == "partial"
@@ -1635,6 +1736,8 @@ def capture_one(
         and not CHALLENGE_RE.search(markdown[:5000])
     ):
         status = "ok"
+    if original_bytes is not None and status == "failed":
+        status = "partial"
     if not markdown.strip() or status == "failed":
         failure_reason = direct_error or "没有提取到可读正文"
         return {
@@ -1676,7 +1779,7 @@ def capture_one(
     )
     assets_dir = collection_dir / "sources" / source_id / "assets"
 
-    if download_image_files and max_images > 0:
+    if download_image_files and max_images > 0 and original_bytes is None:
         markdown, asset_records, image_warnings = download_images(
             markdown,
             final_url,
@@ -1687,12 +1790,31 @@ def capture_one(
         )
         warnings.extend(image_warnings)
 
-    content_sha256 = sha256_text(markdown)
+    content_sha256 = (
+        sha256_bytes(original_bytes)
+        if original_bytes is not None
+        and conversion_result is not None
+        and not conversion_result.textual
+        else sha256_text(markdown)
+    )
     capture_id = content_sha256[:12]
     captured_at, captured_at_local = now_times()
     title = clean_inline_text(str(metadata.get("title") or "")) or first_markdown_heading(markdown)
     if not title:
         title = urllib.parse.urlsplit(final_url).netloc or final_url
+    original_sha256 = sha256_bytes(original_bytes) if original_bytes is not None else ""
+    format_label = clean_inline_text(
+        str(
+            metadata.get("format")
+            or (
+                "Markdown 文档"
+                if route == "native_markdown"
+                else "HTML 网页"
+                if raw_html is not None
+                else ""
+            )
+        )
+    )
 
     entry_metadata: dict[str, Any] = {
         "schema_version": 1,
@@ -1710,14 +1832,24 @@ def capture_one(
         "last_checked_at": captured_at,
         "language": clean_inline_text(str(metadata.get("language") or "")),
         "extractor": route,
+        "format": format_label,
+        "content_type": content_type,
         "warnings": warnings,
         "content_sha256": content_sha256,
+        "original_file": original_name,
+        "original_sha256": original_sha256,
+        "original_size": len(original_bytes) if original_bytes is not None else 0,
         "text_units": text_units(markdown),
         "assets": asset_records,
         "attempts": route_attempts,
         "raw_html_saved": bool(save_html and raw_html is not None),
         "snapshot_requested": snapshot,
         "snapshot_saved": False,
+        "snapshot_skipped_reason": (
+            "文件类来源已保留原始文件，无需 SingleFile 网页快照"
+            if snapshot and original_bytes is not None
+            else ""
+        ),
     }
 
     # Write content before attempting an optional, expensive snapshot.
@@ -1727,9 +1859,11 @@ def capture_one(
         markdown,
         raw_html,
         save_html,
+        original_bytes,
+        original_name,
     )
 
-    if snapshot:
+    if snapshot and original_bytes is None:
         snapshot_path = collection_dir / "sources" / source_id / "snapshot.html"
         try:
             run_single_file(final_url, snapshot_path, snapshot_wait_ms, timeout)
@@ -1752,6 +1886,8 @@ def capture_one(
         "source_url": requested_url,
         "path": str(note_path),
         "route": route,
+        "format": entry_metadata.get("format", ""),
+        "original_file": entry_metadata.get("original_file", ""),
         "warnings": entry_metadata["warnings"],
         "attempts": route_attempts,
     }
@@ -1974,6 +2110,8 @@ def doctor_report() -> dict[str, Any]:
         crawl4ai_version = importlib.metadata.version("crawl4ai")
     except importlib.metadata.PackageNotFoundError:
         crawl4ai_version = get_version("crwl", ["--version"])
+        if crawl4ai_version.startswith("Usage:"):
+            crawl4ai_version = ""
     crawl4ai_installed, crawl4ai_ready, crawl4ai_detail = crawl4ai_readiness()
     defuddle_installed = shutil.which("defuddle") is not None
     defuddle_ready = bool(
@@ -2014,6 +2152,7 @@ def doctor_report() -> dict[str, Any]:
         "local_only": True,
         "default_root": str(default_root()),
         "adapters": adapters,
+        "formats": format_capabilities(),
     }
 
 
@@ -2024,6 +2163,10 @@ def print_capture_result(result: dict[str, Any]) -> None:
         print(f"  source_id：{result['source_id']}")
         print(f"  路径：{result['path']}")
         print(f"  路由：{result['route']}")
+        if result.get("format"):
+            print(f"  格式：{result['format']}")
+        if result.get("original_file"):
+            print(f"  原始文件：{result['original_file']}")
         for warning in result.get("warnings") or []:
             print(f"  警告：{warning}")
     else:
@@ -2056,6 +2199,19 @@ def command_doctor(args: argparse.Namespace) -> int:
             if not info["installed"] or info.get("ready") is False:
                 print(f"    安装：{info['install_hint']}")
         print("云端回退：已禁用")
+        formats = report.get("formats", {})
+        print("文档格式能力：")
+        print(f"  PDF：{formats.get('pdf', {}).get('engine', '未知')}")
+        print(
+            "  DOCX/XLSX/PPTX/ODT/ODS/ODP："
+            f"{formats.get('office_openxml', {}).get('engine', '未知')}"
+        )
+        print(f"  旧版 Office/RTF：{formats.get('legacy_office', {}).get('engine', '未知')}")
+        print(
+            "  EPUB/OFD："
+            f"{formats.get('ebooks_and_chinese_docs', {}).get('engine', '未知')}"
+        )
+        print("  其他格式：直接保存 original.<扩展名>，标记为 partial")
     return 0 if report["ok"] else 1
 
 
@@ -2181,6 +2337,10 @@ def command_show(args: argparse.Namespace) -> int:
         print(f"采集时间：{row['captured_at']}")
         print(f"状态：{row['status']}")
         print(f"路由：{row['extractor']}")
+        if metadata.get("format"):
+            print(f"格式：{metadata['format']}")
+        if metadata.get("original_file"):
+            print(f"原始文件：{metadata['original_file']}")
         print(f"路径：{note_path}")
     return 0
 
@@ -2199,8 +2359,8 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--json", action="store_true", help="输出 JSON")
     doctor.set_defaults(func=command_doctor)
 
-    capture = subparsers.add_parser("capture", help="采集一个或多个 URL")
-    capture.add_argument("urls", nargs="+", help="需要采集的 URL")
+    capture = subparsers.add_parser("capture", help="采集网页或下载 PDF、Office 等文件")
+    capture.add_argument("urls", nargs="+", help="需要采集的网页或文件 URL")
     capture.add_argument("--collection", required=True, help="collection 名称")
     capture.add_argument("--root", help="资料库根目录")
     capture.add_argument(

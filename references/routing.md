@@ -9,9 +9,10 @@ CLI 是本地控制层，不调用托管阅读器、搜索 API 或云端抓取�
 1. 由本地进程请求 URL，同时声明 `Accept: text/markdown` 与 HTML 备选类型。
 2. 如果服务器返回 Markdown 或明显的 Markdown 风格纯文本，保存为 `native_markdown`。
 3. 如果返回 HTML，优先使用本地 Defuddle；未安装时使用内置 HTML 抽取器。
-4. 对微信公众号域名优先定位专用正文根节点，并清理常见公众号噪音。
-5. 如果结果为 `partial` 或 `failed`，且本地 Crawl4AI（`crwl`）可用，再尝试 Crawl4AI，并保留本地质量更好的结果。
-6. 仍无可用正文时返回 `failed`，同时记录尝试过的路由和错误。绝不进行云端回退。
+4. 如果返回 PDF、Office、ODT、EPUB、OFD、CSV、JSON 等文件，先保存 `original.<扩展名>`，再用对应的本地解析器生成 Markdown。
+5. 对微信公众号域名优先定位专用正文根节点，并清理常见公众号噪音。
+6. 如果网页结果为 `partial` 或 `failed`，且本地 Crawl4AI（`crwl`）可用，再尝试 Crawl4AI，并保留本地质量更好的结果。
+7. 文件格式无法自动提取时保留原文件并标记 `partial`，不直接失败。仍无可用内容时返回 `failed`，同时记录尝试过的路由和错误。绝不进行云端回退。
 
 显式引擎选项：
 
@@ -55,6 +56,9 @@ CLI 是本地控制层，不调用托管阅读器、搜索 API 或云端抓取�
 |---|---|
 | `Unsupported content type` | 检查 URL 是否为 PDF 或 Office 文件；v0.1 尚未转换这类文件。 |
 | 结果 `partial` 且只有 JavaScript 壳 | 安装或启用本地 Crawl4AI 后重试，或使用该站点专用的本地登录 Profile。 |
+| 扫描版 PDF 没有正文 | 原始 PDF 已保存；在 `doctor` 确认 PDF 引擎后，需要本地 OCR 才能建立全文索引。 |
+| 旧版 DOC/XLS/PPT 无法解析 | 安装 LibreOffice 后重试；你也可以直接使用已保存的原始文件。 |
+| 图片或未知格式为 `partial` | 这是设计行为：原文件已经下载，当前版本不自动做图片 OCR 或未知格式解析。 |
 | 微信公众号标题缺失或正文很短 | 使用 `--engine wechat` 重试；页面被拦截时改用本地浏览器 Profile，不要调用托管 API。 |
 | 网站需要登录 | 使用该站点专用的本地浏览器 Profile，并把凭据放在资料库之外。 |
 | Defuddle 未安装 | 使用内置抽取器，或在用户同意后本地安装 Defuddle。 |

@@ -1,4 +1,4 @@
 interface:
   display_name: "本地网页采集与检索"
-  short_description: "本地采集网页、归档正文并检索已有调研证据，不调用云端抓取接口"
-  default_prompt: "使用 $local-web-capture-and-search 将网页采集到本地资料库，并检索已有证据。"
+  short_description: "把网页与报告存成可反复检索的本地资料，调研时先查已有证据，减少重复浏览和上下文浪费"
+  default_prompt: "使用 $local-web-capture-and-search 先保存网页和报告，再让 Agent 从本地资料中检索并整理证据，减少重复浏览和上下文消耗。"

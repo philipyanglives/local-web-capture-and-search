@@ -8,6 +8,7 @@
 └── sources/<source-id>/
     ├── note.md
     ├── meta.json
+    ├── original.<ext>
     ├── assets/<sha256-prefix>.<ext>
     ├── raw.html
     ├── snapshot.html
@@ -37,11 +38,13 @@ canonical_url: "https://..."
 captured_at: "2026-12-23T..."
 status: "ok"
 extractor: "builtin"
+format: "PDF 文档"
+original_file: "original.pdf"
 content_sha256: "..."
 ---
 ```
 
-默认会把图片下载到 `assets/`，并把 Markdown 链接改写为相对路径。需要保留远程图片 URL 时使用 `--no-images`。
+默认会把网页图片下载到 `assets/`，并把 Markdown 链接改写为相对路径。需要保留远程图片 URL 时使用 `--no-images`。PDF、Office、EPUB、OFD、CSV 等文件会保存为同目录下的 `original.<扩展名>`。
 
 ## `meta.json`
 
@@ -49,6 +52,7 @@ content_sha256: "..."
 
 - schema 版本、source/capture ID、状态、标题、URL、作者、发布时间、采集时间和语言
 - 抽取器路由、警告、路由尝试记录、内容哈希和文本单元数
+- 格式名称、原始文件名、原始文件 SHA-256、原始文件大小和内容类型
 - 本地资源记录，包括原始 URL、相对路径和 SHA-256
 - 是否保存了原始 HTML 或 SingleFile 快照
 
@@ -77,4 +81,4 @@ Agent 应先读取片段；需要更多上下文时，再按返回路径读取�
 
 ## 版本历史
 
-`--refresh check` 发现内容哈希变化时，会把旧笔记和元数据复制到 `history/<previous-capture-id>/`。资源继续按内容寻址保存在当前来源目录。历史笔记中的 `assets/` 链接会改写为 `../../assets/`，确保从历史目录仍可查看。
+`--refresh check` 发现内容哈希变化时，会把旧笔记和元数据复制到 `history/<previous-capture-id>/`。资源继续按内容寻址保存在当前来源目录。如果旧版本有 `original.<扩展名>`，也会一并保留到历史目录。历史笔记中的 `assets/` 链接会改写为 `../../assets/`，确保从历史目录仍可查看。

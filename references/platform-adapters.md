@@ -33,7 +33,23 @@ python3 ~/.codex/skills/local-web-capture-and-search/scripts/research.py capture
 
 ## PDF 与 Office 文档
 
-版本 0.1 的核心 CLI 尚未包含 PDF/Office 转换。遇到不支持的内容类型时会明确失败，不会把文档发送到云端服务。PDF/Office 支持属于后续可选本地适配器决策。
+文件 URL 使用与网页相同的 `capture` 命令。CLI 会先直接下载并保留 `original.<扩展名>`，再尽可能生成可检索的 Markdown：
+
+| 格式 | 本地处理方式 |
+|---|---|
+| PDF | 依次尝试 PyMuPDF、pdfplumber、`pdftotext` 或 macOS PDFKit；提取文本层。扫描件保留原文件并标记 `partial` |
+| DOCX/DOCM、XLSX/XLSM、PPTX/PPTM | 使用内置 ZIP/XML 解析器提取标题、正文、表格或幻灯片文本 |
+| DOC、XLS、PPT | 使用本地 LibreOffice 转换后再解析；macOS 上 DOC 还可回退到 `textutil` |
+| ODT/ODS/ODP | 使用内置 ODF 解析器 |
+| EPUB | 按 OPF spine 顺序提取章节 |
+| OFD | 从 ZIP/XML 中提取 `TextCode` 文本对象 |
+| CSV/TSV、JSON/JSONL、XML、YAML、TOML、SQL、TXT、MD | 转成 Markdown 表格或结构化文本 |
+| RTF | 使用 `textutil` 或本地 LibreOffice |
+| 图片、压缩包、未知格式 | 直接下载 `original.<扩展名>`，生成占位笔记并标记 `partial` |
+
+原始文件会随资料一起保存，即使正文解析器暂不可用，也可以直接打开或交给其他本地工具继续处理。
+
+运行 `doctor` 可以查看当前机器实际可用的 PDF 引擎、LibreOffice/textutil 和解析能力。
 
 ## 高保真证据快照
 
@@ -46,7 +62,7 @@ python3 ~/.codex/skills/local-web-capture-and-search/scripts/research.py capture
   --snapshot
 ```
 
-SingleFile 是可选组件，生成的文件可能很大，不应默认对每个 URL 开启。CLI 不使用 SingleFile 的公开时间戳证明功能，因为该功能会把哈希发送到外部服务。
+SingleFile 是可选组件，生成的文件可能很大，不应默认对每个 URL 开启。文件类来源会保留原始文件，CLI 会自动跳过 SingleFile 网页快照。CLI 不使用 SingleFile 的公开时间戳证明功能，因为该功能会把哈希发送到外部服务。
 
 ## 社交平台与登录站点
 
